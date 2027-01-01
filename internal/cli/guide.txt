@@ -1,0 +1,26 @@
+i5 keeps what is left to do in this project, for you and every other agent.
+
+Before you start:
+  i5 list              what is open
+  i5 show 12           read an issue and its notes
+  i5 take 12           say that you are on it
+
+While you work:
+  i5 add               file what you find and will not do now
+  i5 note 12           write what the next one needs to know
+  i5 ask 12            ask the person, and go on with something else
+
+When it is finished and checked:
+  i5 done 12
+
+add, note and ask read the text from stdin. add takes the first line as the
+title, and prints the number of the issue:
+
+i5 add <<'EOF'
+Tests are slow on macOS
+Most of the time goes to starting the daemon.
+EOF
+
+i5 list prints one issue per line, in columns separated by tabs: number, state,
+who has it and title. i5 list todo, doing, waiting or done prints only those.
+mem1/12 is issue 12 of the project mem1, from any directory.
