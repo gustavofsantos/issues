@@ -73,7 +73,7 @@ func Run(dir string, idle time.Duration) error {
 		return err
 	}
 
-	d := &daemon{dir: dir, store: st, build: api.Build(), stop: make(chan struct{}), lastSeen: time.Now()}
+	d := &daemon{dir: dir, store: st, build: api.Build(), stop: make(chan struct{}), watchers: map[chan struct{}]bool{}, lastSeen: time.Now()}
 	srv := &http.Server{Handler: d.handler()}
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
@@ -84,6 +84,7 @@ func Run(dir string, idle time.Duration) error {
 		return err
 	}
 	slog.Info("stopping", "reason", reason)
+	d.stopOnce.Do(func() { close(d.stop) }) // ends the watchers, which Shutdown waits for
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
 	return srv.Shutdown(ctx)
@@ -134,8 +135,9 @@ type daemon struct {
 	stopOnce sync.Once
 
 	mu       sync.Mutex
-	active   int // requests in progress
+	active   int // requests in progress, watchers included
 	lastSeen time.Time
+	watchers map[chan struct{}]bool
 }
 
 // wait returns why the daemon must stop, once there is a reason.
@@ -190,7 +192,11 @@ func (d *daemon) handler() http.Handler {
 			if err := body.Decode(&in); err != nil {
 				return nil, issue.Errorf("bad request: %v", err)
 			}
-			return h(in)
+			out, err := h(in)
+			if err == nil {
+				d.changed()
+			}
+			return out, err
 		})
 	}
 
@@ -214,6 +220,15 @@ func (d *daemon) handler() http.Handler {
 		return d.store.Ask(in.Project, in.Number, in.Author, in.Text)
 	})
 	write("POST /done", func(in api.Write) (issue.Issue, error) { return d.store.Finish(in.Project, in.Number, in.Author) })
+	write("POST /move", func(in api.Write) (issue.Issue, error) {
+		return d.store.Move(in.Project, in.Number, in.Author, issue.State(in.To))
+	})
+	write("POST /edit", func(in api.Write) (issue.Issue, error) {
+		return d.store.Edit(in.Project, in.Number, in.Author, in.Text)
+	})
+	write("POST /delete", func(in api.Write) (issue.Issue, error) { return d.store.Delete(in.Project, in.Number, in.Author) })
+	write("POST /undo", func(in api.Write) (issue.Issue, error) { return d.store.Undo(in.Change, in.Author) })
+	mux.HandleFunc("GET /changes", d.watch)
 	read("POST /shutdown", func(*http.Request) (any, error) {
 		d.stopOnce.Do(func() { close(d.stop) })
 		return nil, nil
@@ -224,6 +239,45 @@ func (d *daemon) handler() http.Handler {
 		defer d.count(-1)
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// watch sends one line each time something changes, until either side leaves.
+// It carries no content: who watches reads again what it shows.
+func (d *daemon) watch(w http.ResponseWriter, r *http.Request) {
+	changes := make(chan struct{}, 1)
+	d.mu.Lock()
+	d.watchers[changes] = true
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.watchers, changes)
+		d.mu.Unlock()
+	}()
+	out := http.NewResponseController(w)
+	for {
+		// The first line tells the client that it will miss nothing from here on.
+		if _, err := w.Write([]byte("\n")); err != nil || out.Flush() != nil {
+			return
+		}
+		select {
+		case <-changes:
+		case <-r.Context().Done():
+			return
+		case <-d.stop:
+			return
+		}
+	}
+}
+
+func (d *daemon) changed() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for watcher := range d.watchers {
+		select {
+		case watcher <- struct{}{}:
+		default: // it has one to read already
+		}
+	}
 }
 
 var errPanic = errors.New("the request panicked")

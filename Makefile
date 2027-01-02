@@ -1,7 +1,7 @@
 FUZZTIME ?= 1m
 GOVULNCHECK = golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-.PHONY: help install try check vuln fuzz
+.PHONY: help install try check vuln fuzz explore
 
 help: ## list these commands
 	@awk -F ':.*## ' '/^[a-z]+:.*## / { printf "make %-9s %s\n", $$1, $$2 }' Makefile
@@ -26,3 +26,6 @@ vuln: ## known vulnerabilities in the code that i5 calls; needs the network
 # Go would spend its time trying to make inputs smaller.
 fuzz: ## random sessions of agents and a person (FUZZTIME=1m)
 	go test ./cmd/i5 -run '^$$' -fuzz FuzzSessions -fuzztime $(FUZZTIME) -fuzzminimizetime 10x
+
+explore: ## random keys in the interface, by Bombadil (FUZZTIME=1m); needs npx
+	explore/explore.sh $(FUZZTIME)

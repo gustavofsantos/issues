@@ -2,6 +2,7 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -194,6 +195,26 @@ func (c *Client) Finish(project string, number int, author string) (issue.Issue,
 	return c.write("/done", api.Write{Project: project, Number: number, Author: author})
 }
 
+// Move brings an issue to a state, whoever has it.
+func (c *Client) Move(project string, number int, author string, to issue.State) (issue.Issue, error) {
+	return c.write("/move", api.Write{Project: project, Number: number, Author: author, To: string(to)})
+}
+
+// Edit replaces the text of an issue.
+func (c *Client) Edit(project string, number int, author, text string) (issue.Issue, error) {
+	return c.write("/edit", api.Write{Project: project, Number: number, Author: author, Text: text})
+}
+
+// Delete hides an issue from everyone.
+func (c *Client) Delete(project string, number int, author string) (issue.Issue, error) {
+	return c.write("/delete", api.Write{Project: project, Number: number, Author: author})
+}
+
+// Undo undoes a change, which is in the answer to what made it.
+func (c *Client) Undo(change int64, author string) (issue.Issue, error) {
+	return c.write("/undo", api.Write{Change: change, Author: author})
+}
+
 func (c *Client) write(path string, in api.Write) (issue.Issue, error) {
 	var out issue.Issue
 	in.Text = issue.Clean(in.Text) // before JSON replaces invalid UTF-8 its own way
@@ -216,6 +237,36 @@ func (c *Client) List(project string, state issue.State) ([]issue.Issue, error) 
 	query := url.Values{"project": {project}, "state": {string(state)}}
 	err := c.call("GET", "/list?"+query.Encode(), nil, &out)
 	return out, err
+}
+
+// Watch calls changed when it starts to watch and after every change, until ctx
+// ends. It connects again, and starts the daemon, as needed.
+func (c *Client) Watch(ctx context.Context, changed func()) {
+	for ctx.Err() == nil {
+		if c.ensure("") == nil {
+			c.watch(ctx, changed)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// watch returns when the connection ends, which Watch takes as a pause.
+func (c *Client) watch(ctx context.Context, changed func()) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://i5/changes", nil)
+	if err != nil {
+		return
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return
+	}
+	defer res.Body.Close()
+	for lines := bufio.NewScanner(res.Body); lines.Scan(); {
+		changed()
+	}
 }
 
 // call makes one request, and makes it again while the daemon stops before it

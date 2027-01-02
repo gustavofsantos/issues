@@ -19,6 +19,7 @@ import (
 	"github.com/gustavofsantos/issues/internal/client"
 	"github.com/gustavofsantos/issues/internal/daemon"
 	"github.com/gustavofsantos/issues/internal/issue"
+	"github.com/gustavofsantos/issues/internal/tui"
 )
 
 // guide is the whole manual. Agents read it at the start of every session.
@@ -55,7 +56,23 @@ func Main(args []string) int {
 	if s.Project, err = currentProject("."); err != nil {
 		return s.fail(err)
 	}
+	if len(args) == 0 && s.Author == issue.Me && s.Stdin == nil && isTerminal(os.Stdout) {
+		return s.interact()
+	}
 	return s.Run(args)
+}
+
+// interact shows the interface.
+func (s Session) interact() int {
+	c, err := client.Connect(s.Dir)
+	if err == nil {
+		defer c.Close()
+		err = tui.Run(c, s.Dir, s.Project)
+	}
+	if err != nil {
+		return s.fail(err)
+	}
+	return 0
 }
 
 func (s Session) fail(err error) int {

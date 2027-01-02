@@ -11,13 +11,17 @@
 - Output is for pipes: plain text, one issue per line, columns separated by tabs.
 - Errors say what to do next; agents learn the tool from them.
 - Code, commands and interface text are in plain English.
+- All the keys of the interface fit in its last line, and every change that they
+  make can be undone.
+- Colors come from the terminal. Never paint a background other than the
+  selected row's.
 
 `make` lists the commands for working on i5. Check with `make check`, which
 checks what CI does.
 
 ## Tests
 
-Few, and each for a reason. There are three kinds:
+Few, and each for a reason. There are four kinds:
 
 - **Features**, in `features/`: what i5 promises to the people and agents who
   use it, in their words. They run the real command and daemon. Write the
@@ -28,5 +32,9 @@ Few, and each for a reason. There are three kinds:
   command, whatever came before. They do not repeat what a feature says. Run
   `make fuzz` after a change to the rules or to what is saved, and commit the
   failing input that it leaves in `testdata` along with the fix.
+- **Random keys**, in `explore/`: what must be true of the screen whatever is
+  pressed, while an agent works. Run `make explore` after a change to the
+  interface. When it fails it says how to see the trace, which has the screen
+  after each key.
 
 Before you add a test, look for the one that should have caught the problem.
