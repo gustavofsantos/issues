@@ -27,10 +27,19 @@ import (
 func TestMain(m *testing.M) {
 	// The workers of a fuzz test have the variable too, and are not i5.
 	worker := len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "-test.")
-	if os.Getenv("I5_TEST_MAIN") != "" && !worker {
+	switch main := os.Getenv("I5_TEST_MAIN"); {
+	case worker && main != "":
+		// Go interrupts a slow worker at the end, which stops the daemon in it. The
+		// next command would start one that outlives the worker, and Go would wait
+		// for it.
+		os.Setenv("I5_TEST_MAIN", "never")
+	case main == "never":
+		os.Exit(1)
+	case main != "":
 		os.Exit(cli.Main(os.Args[1:]))
+	default:
+		os.Setenv("I5_TEST_MAIN", "1")
 	}
-	os.Setenv("I5_TEST_MAIN", "1")
 	os.Exit(m.Run())
 }
 
