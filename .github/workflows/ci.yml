@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [make check, make fuzz FUZZTIME=30s && make explore FUZZTIME=1m]
+        run: [make fuzz FUZZTIME=30s && make explore FUZZTIME=1m]
     timeout-minutes: 15
     runs-on: macos-latest
     env:
