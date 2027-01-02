@@ -23,9 +23,12 @@ var schema1 string
 //go:embed schema2.sql
 var schema2 string
 
+//go:embed schema3.sql
+var schema3 string
+
 // schemas has what each version of the database adds to the one before. The
 // version of a database is how many of them it has.
-var schemas = []string{schema1, schema2}
+var schemas = []string{schema1, schema2, schema3}
 
 // Store is the database. Its single connection locks the file, so that no
 // other program changes it behind the daemon.
@@ -108,12 +111,16 @@ func explain(path string, err error) error {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// record is an issue as it is saved, without its notes.
+// record is the latest revision of an issue, without its notes.
 type record struct {
 	issue.Issue
-	text    string
-	author  string
-	deleted bool
+	text     string
+	author   string // who filed it
+	deleted  bool
+	revision int
+	// stands is the revision that it is equal to: the one that an undo brought
+	// back, or else itself. It is 0 if the filing was undone.
+	stands int
 }
 
 // Add files an issue in a project.
@@ -132,20 +139,18 @@ func (s *Store) Add(project, author, text string) (issue.Issue, error) {
 	defer tx.Rollback()
 	now := time.Now()
 	title, _ := issue.Split(text)
-	i := issue.Issue{Project: project, Title: title, State: issue.Todo, CreatedAt: now, MovedAt: now}
+	r := record{text: text, Issue: issue.Issue{Project: project, Title: title, State: issue.Todo, CreatedAt: now, MovedAt: now}}
 	var seq int64
 	// The numbers of deleted issues are not used again.
-	if err := tx.QueryRow(`INSERT INTO issues (project, number, text, state, author, created_at, moved_at)
-		SELECT ?1, coalesce(max(number), 0) + 1, ?2, 'todo', ?3, ?4, ?4 FROM issues WHERE project = ?1
-		RETURNING seq, number`, project, text, author, now.UnixMilli()).Scan(&seq, &i.Number); err != nil {
+	if err := tx.QueryRow(`INSERT INTO issues (project, number, revision)
+		SELECT ?1, coalesce(max(number), 0) + 1, 1 FROM issues WHERE project = ?1
+		RETURNING seq, number`, project).Scan(&seq, &r.Number); err != nil {
 		return issue.Issue{}, err
 	}
-	// Undoing the first change leaves the issue as if it was never there.
-	before := record{Issue: i, text: text, author: author, deleted: true}
-	if i.Change, err = remember(tx, seq, before, text, nil, author, now); err != nil {
+	if err := revise(tx, seq, &r, author, now); err != nil {
 		return issue.Issue{}, err
 	}
-	return i, tx.Commit()
+	return r.Issue, tx.Commit()
 }
 
 // Take gives an issue to author. It fails if someone has it, even under the
@@ -258,9 +263,10 @@ func onlyPerson(author, does string) error {
 	return nil
 }
 
-// Undo makes an issue what it was before a change that author made. It fails if
-// something else changed it since, which would be undone too.
-func (s *Store) Undo(change int64, author string) (issue.Issue, error) {
+// Undo makes an issue what it was before a revision that author made, and hides
+// the note that came with it. It fails if something else changed the issue
+// since, which would be undone too.
+func (s *Store) Undo(project string, number, revision int, author string) (issue.Issue, error) {
 	if err := onlyPerson(author, "undoes a change"); err != nil {
 		return issue.Issue{}, err
 	}
@@ -269,32 +275,36 @@ func (s *Store) Undo(change int64, author string) (issue.Issue, error) {
 		return issue.Issue{}, err
 	}
 	defer tx.Rollback()
-	var project, by string
-	var number int
-	var seq, latest int64
-	var note sql.NullInt64
-	err = tx.QueryRow(`SELECT i.seq, i.project, i.number, c.author, c.note,
-			(SELECT max(seq) FROM changes WHERE issue = i.seq AND NOT undone)
-		FROM changes c JOIN issues i ON i.seq = c.issue WHERE c.seq = ? AND NOT c.undone`, change).
-		Scan(&seq, &project, &number, &by, &note, &latest)
+	seq, latest, err := get(tx, project, number)
+	if err != nil {
+		return issue.Issue{}, err
+	}
+	if latest.stands < revision {
+		return issue.Issue{}, issue.Errorf("that was already undone")
+	}
+	var by string
+	var restores int // what stood before the revision, and not another undo
+	err = tx.QueryRow(`SELECT r.author, coalesce(before.restores, before.revision, 0) FROM issue_revisions r
+		LEFT JOIN issue_revisions before ON before.issue = r.issue AND before.revision = r.revision - 1
+		WHERE r.issue = ? AND r.revision = ?`, seq, revision).Scan(&by, &restores)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return issue.Issue{}, issue.Errorf("that was already undone")
+		return issue.Issue{}, issue.Errorf("%s has no revision %d. Nothing was undone.", latest.ID(), revision)
 	case err != nil:
 		return issue.Issue{}, err
 	case by != author:
-		return issue.Issue{}, issue.Errorf("%s made that change to %s. Nothing was undone.", by, issue.ID(project, number))
-	case latest != change:
-		return issue.Issue{}, issue.Errorf("%s changed again after that, so nothing was undone.", issue.ID(project, number))
+		return issue.Issue{}, issue.Errorf("%s made that change to %s. Nothing was undone.", by, latest.ID())
+	case latest.stands != revision:
+		return issue.Issue{}, issue.Errorf("%s changed again after that, so nothing was undone.", latest.ID())
 	}
-	if _, err := tx.Exec(`UPDATE issues SET text = coalesce(c.text, issues.text), state = c.state, owner = c.owner,
-		moved_at = c.moved_at, deleted = c.deleted FROM changes c WHERE c.seq = ? AND issues.seq = c.issue`, change); err != nil {
+	// Before it was filed there is nothing to bring back, so it is deleted.
+	if _, err := tx.Exec(`INSERT INTO issue_revisions (issue, revision, text, state, owner, moved_at, deleted, restores, author, created_at)
+		SELECT issue, ?1, text, state, owner, moved_at, ?2 = 0, ?2, ?3, ?4
+		FROM issue_revisions WHERE issue = ?5 AND revision = max(?2, 1)`,
+		latest.revision+1, restores, author, time.Now().UnixMilli(), seq); err != nil {
 		return issue.Issue{}, err
 	}
-	if _, err := tx.Exec("UPDATE changes SET undone = 1, note = NULL WHERE seq = ?", change); err != nil {
-		return issue.Issue{}, err
-	}
-	if _, err := tx.Exec("DELETE FROM notes WHERE seq = ?", note); err != nil {
+	if _, err := tx.Exec("UPDATE issues SET revision = ? WHERE seq = ?", latest.revision+1, seq); err != nil {
 		return issue.Issue{}, err
 	}
 	_, after, err := get(tx, project, number)
@@ -309,8 +319,8 @@ type note struct {
 	question bool
 }
 
-// change runs move on an issue and saves what it leaves, along with a note if
-// there is one, all or nothing. What the issue was before stays in changes.
+// change runs move on an issue and saves what it leaves as a new revision,
+// along with a note if there is one, all or nothing.
 func (s *Store) change(project string, number int, author string, added *note, move func(*record) error) (issue.Issue, error) {
 	if added != nil {
 		added.text = issue.Clean(added.text)
@@ -338,42 +348,38 @@ func (s *Store) change(project string, number int, author string, added *note, m
 		return issue.Issue{}, err
 	}
 	now := time.Now()
-	var written any
-	if added != nil {
-		if err := tx.QueryRow(`INSERT INTO notes (issue, question, text, author, created_at) VALUES (?, ?, ?, ?, ?) RETURNING seq`,
-			seq, added.question, added.text, author, now.UnixMilli()).Scan(&written); err != nil {
+	// The note of an agent that changes nothing else makes no revision: nobody
+	// undoes it, and it must not keep a person from undoing what came before.
+	var revision any
+	if after != before || added != nil && author == issue.Me {
+		if after.State != before.State || after.Owner != before.Owner {
+			after.MovedAt = now
+		}
+		if err := revise(tx, seq, &after, author, now); err != nil {
 			return issue.Issue{}, err
 		}
+		revision = after.revision
 	}
-	// The note of an agent that changes nothing else is not in changes: nobody
-	// undoes it, and it must not keep a person from undoing what came before.
-	if after == before && (added == nil || author != issue.Me) {
-		return after.Issue, tx.Commit()
-	}
-	if after.State != before.State || after.Owner != before.Owner {
-		after.MovedAt = now
-	}
-	if after.Change, err = remember(tx, seq, before, after.text, written, author, now); err != nil {
-		return issue.Issue{}, err
-	}
-	if _, err := tx.Exec("UPDATE issues SET text = ?, state = ?, owner = nullif(?, ''), moved_at = ?, deleted = ? WHERE seq = ?",
-		after.text, after.State, after.Owner, after.MovedAt.UnixMilli(), after.deleted, seq); err != nil {
-		return issue.Issue{}, err
+	if added != nil {
+		if _, err := tx.Exec("INSERT INTO notes (issue, revision, question, text, author, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+			seq, revision, added.question, added.text, author, now.UnixMilli()); err != nil {
+			return issue.Issue{}, err
+		}
 	}
 	return after.Issue, tx.Commit()
 }
 
-// remember saves what an issue was before a change, and returns the number of
-// the change. The text is there only if it is another one now.
-func remember(tx *sql.Tx, seq int64, before record, textNow string, note any, author string, at time.Time) (change int64, err error) {
-	var text any
-	if before.text != textNow {
-		text = before.text
+// revise saves what an issue is now as its next revision.
+func revise(tx *sql.Tx, seq int64, r *record, author string, at time.Time) error {
+	r.revision++
+	r.stands, r.Revision = r.revision, r.revision
+	if _, err := tx.Exec(`INSERT INTO issue_revisions (issue, revision, text, state, owner, moved_at, deleted, author, created_at)
+		VALUES (?, ?, ?, ?, nullif(?, ''), ?, ?, ?, ?)`,
+		seq, r.revision, r.text, r.State, r.Owner, r.MovedAt.UnixMilli(), r.deleted, author, at.UnixMilli()); err != nil {
+		return err
 	}
-	err = tx.QueryRow(`INSERT INTO changes (issue, text, state, owner, moved_at, deleted, note, author, created_at)
-		VALUES (?, ?, ?, nullif(?, ''), ?, ?, ?, ?, ?) RETURNING seq`,
-		seq, text, before.State, before.Owner, before.MovedAt.UnixMilli(), before.deleted, note, author, at.UnixMilli()).Scan(&change)
-	return change, err
+	_, err := tx.Exec("UPDATE issues SET revision = ? WHERE seq = ?", r.revision, seq)
+	return err
 }
 
 // Get returns an issue and its notes.
@@ -392,7 +398,7 @@ func (s *Store) Get(project string, number int) (issue.Full, error) {
 	}
 	full := issue.Full{Issue: r.Issue, Author: r.author}
 	_, full.Body = issue.Split(r.text)
-	rows, err := tx.Query("SELECT question, text, author, created_at FROM notes WHERE issue = ? ORDER BY seq", seq)
+	rows, err := tx.Query("SELECT question, text, author, created_at FROM current_notes WHERE issue = ? ORDER BY seq", seq)
 	if err != nil {
 		return issue.Full{}, err
 	}
@@ -413,9 +419,9 @@ func (s *Store) Get(project string, number int) (issue.Full, error) {
 func get(tx *sql.Tx, project string, number int) (seq int64, r record, err error) {
 	var created, moved int64
 	r.Project, r.Number = project, number
-	err = tx.QueryRow(`SELECT seq, text, state, coalesce(owner, ''), author, created_at, moved_at, deleted
-		FROM issues WHERE project = ? AND number = ?`, project, number).
-		Scan(&seq, &r.text, &r.State, &r.Owner, &r.author, &created, &moved, &r.deleted)
+	err = tx.QueryRow(`SELECT seq, text, state, coalesce(owner, ''), author, created_at, moved_at, deleted,
+		revision, coalesce(restores, revision) FROM latest_issues WHERE project = ? AND number = ?`, project, number).
+		Scan(&seq, &r.text, &r.State, &r.Owner, &r.author, &created, &moved, &r.deleted, &r.revision, &r.stands)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, r, missing(r.Issue)
 	}
@@ -432,7 +438,7 @@ func missing(i issue.Issue) error {
 // empty state is everything that is open. What waits for a person comes first,
 // and then the oldest. Of what is done, the latest comes first.
 func (s *Store) List(project string, state issue.State) ([]issue.Issue, error) {
-	rows, err := s.db.Query(`SELECT project, number, text, state, coalesce(owner, ''), created_at, moved_at FROM issues
+	rows, err := s.db.Query(`SELECT project, number, text, state, coalesce(owner, ''), created_at, moved_at FROM latest_issues
 		WHERE NOT deleted AND (?1 = '' OR project = ?1) AND (state = ?2 OR (?2 = '' AND state <> 'done'))
 		ORDER BY CASE state WHEN 'waiting' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END,
 			CASE state WHEN 'done' THEN -moved_at END, seq`, project, state)

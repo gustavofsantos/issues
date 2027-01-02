@@ -119,6 +119,31 @@ Feature: See it all in one list
       | m enter   | is done       |
       | n y enter | has your note |
 
+  Scenario: I undo several changes, from the last to the first
+    Given I open i5
+    When I press "n y enter"
+    Then the screen shows "1 has your note"
+    When I press "m enter"
+    Then the screen shows "1 is done"
+    When I press "ctrl+z"
+    Then the screen shows "1 has your note"
+    When I press "d"
+    Then the screen shows "1 was deleted"
+    When I press "ctrl+z"
+    Then the screen shows "1 has your note"
+    When I press "ctrl+z"
+    Then the screen no longer shows "ctrl+z undo"
+    When codex runs "i5 show 1"
+    Then it prints:
+      """
+      issue: mem1/1
+      state: doing
+      owner: codex
+      filed: me, <time>
+
+      Add CSV export
+      """
+
   Scenario: Undoing does not undo what an agent did
     Given I open i5
     When I press "m up enter"

@@ -180,10 +180,10 @@ func (p *product) undo(how int, id, text string) {
 	case 4:
 		i, err = c.Delete("mem1", number, issue.Me)
 	}
-	if err != nil || i.Change == 0 { // it is missing, or it was like that already
+	if err != nil || i.Revision == 0 { // it is missing, or it was like that already
 		return
 	}
-	if _, err := c.Undo(i.Change, issue.Me); err != nil {
+	if _, err := c.Undo("mem1", number, i.Revision, issue.Me); err != nil {
 		p.fail("undo: %v", err)
 	}
 }

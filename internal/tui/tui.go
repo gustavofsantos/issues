@@ -85,8 +85,8 @@ const undone = "is as it was"
 
 // undoable is a change that ctrl+z undoes.
 type undoable struct {
-	change int64
-	said   string // what it did
+	issue issue.Issue
+	said  string // what it did
 }
 
 type (
@@ -210,8 +210,8 @@ func (a *app) receive(got answer) {
 	if got.refused != nil {
 		a.notice = got.refused.Error()
 	} else if got.changed.Number > 0 {
-		if got.changed.Change > 0 {
-			a.undo = append(a.undo, undoable{got.changed.Change, a.name(got.changed) + " " + got.said})
+		if got.changed.Revision > 0 {
+			a.undo = append(a.undo, undoable{got.changed, a.name(got.changed) + " " + got.said})
 			a.undo = a.undo[max(0, len(a.undo)-maxUndo):]
 		}
 		if a.mode != looking { // what was being written or carried is saved
@@ -368,7 +368,9 @@ func (a *app) undoLast() tea.Cmd {
 		return nil
 	}
 	last := a.undo[len(a.undo)-1]
-	return a.request(undone, func() (issue.Issue, error) { return a.client.Undo(last.change, issue.Me) })
+	return a.request(undone, func() (issue.Issue, error) {
+		return a.client.Undo(last.issue.Project, last.issue.Number, last.issue.Revision, issue.Me)
+	})
 }
 
 // firstStop is where an issue goes when it is picked up: what comes next in
