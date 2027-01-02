@@ -76,12 +76,14 @@ export const screenIsWhole = soon(() => screen.current.framed);
 
 export const headingsCountTheirIssues = soon(() => screen.current.counted);
 
-// The line over the keys says why, and undoing takes back what was added.
+// The line over the keys says why, and undoing takes back what was added. A key
+// pressed before the change was saved hides that line as soon as it appears.
 export const noIssueLeavesWithoutAWord = always(() => {
   const before = screen.current;
   return next(() => {
     const after = screen.current;
     if (!before.places || !after.places) return true;
+    if (before.mode === "looking" && after.mode !== "looking") return true;
     const left = Object.keys(before.places).filter((id) => !(id in after.places!));
     return left.every((id) =>
       new RegExp(`^${id} (is done|was deleted) `).test(after.message) || before.message.startsWith(`${id} was added `));
@@ -94,7 +96,10 @@ export const escPutsTheIssueBack = always(() => {
     const after = screen.current;
     if (!before.carried || pressed.current !== "\x1b" || !after.places) return true;
     // The terminal waits for what may follow an esc, so it can take a moment.
-    return after.mode !== "looking" || after.places[before.carried.id] === before.carried.from;
+    if (after.mode !== "looking") return true;
+    // With enter just before it, the issue was still being saved in its new place.
+    const saved = after.message.startsWith(`${before.carried.id} is `);
+    return saved || after.places[before.carried.id] === before.carried.from;
   });
 });
 
