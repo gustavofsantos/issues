@@ -9,12 +9,15 @@ import (
 )
 
 // Write is the body of every POST that changes an issue. Number is missing in
-// /add, and Text in /take and /done.
+// /add, Text is only where something is written, and /undo takes only Change
+// and Author.
 type Write struct {
 	Project string `json:"project"`
 	Number  int    `json:"number,omitempty"`
 	Author  string `json:"author"`
 	Text    string `json:"text,omitempty"`
+	To      string `json:"to,omitempty"`     // the state, in /move
+	Change  int64  `json:"change,omitempty"` // the one to undo
 }
 
 // Error is the body of every response that is not 200.

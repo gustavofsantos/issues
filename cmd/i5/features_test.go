@@ -51,6 +51,7 @@ type world struct {
 	output    string // of the last command
 	err       error
 	succeeded int // of the sessions that ran at the same time
+	terminal  *terminal
 }
 
 func steps(sc *godog.ScenarioContext) {
@@ -62,6 +63,9 @@ func steps(sc *godog.ScenarioContext) {
 		return ctx, err
 	})
 	sc.After(func(ctx context.Context, _ *godog.Scenario, _ error) (context.Context, error) {
+		if w.terminal != nil {
+			w.terminal.close()
+		}
 		return ctx, errors.Join(w.killDaemon(), os.RemoveAll(w.root))
 	})
 	sc.Step(`^I am in the project "([^"]*)"$`, w.enterProject)
@@ -73,6 +77,21 @@ func steps(sc *godog.ScenarioContext) {
 		w.output, w.err = w.run(who, command, strings.ReplaceAll(text.Content, "<esc>", "\x1b"))
 	})
 	sc.Step(`^(\d+) sessions of ([a-z-]+) run "([^"]*)" at the same time$`, w.runTogether)
+	sc.Step(`^I open i5$`, w.open)
+	sc.Step(`^I press "([^"]*)"$`, func(keys string) error { return w.terminal.press(strings.Fields(keys)...) })
+	sc.Step(`^I type "([^"]*)"$`, func(text string) { w.terminal.emulator.SendText(text) })
+	sc.Step(`^my editor will write:$`, func(text *godog.DocString) error {
+		return os.WriteFile(filepath.Join(w.root, "text"), []byte(text.Content+"\n"), 0o600)
+	})
+	sc.Step(`^the screen shows "([^"]*)"$`, func(want string) error {
+		return w.terminal.until(func(screen string) bool { return strings.Contains(screen, want) })
+	})
+	sc.Step(`^the screen no longer shows "([^"]*)"$`, func(gone string) error {
+		return w.terminal.until(func(screen string) bool { return !strings.Contains(screen, gone) })
+	})
+	sc.Step(`^the screen shows:$`, func(want *godog.DocString) error {
+		return w.terminal.until(func(screen string) bool { return strings.Contains(squeeze(screen), squeeze(want.Content)) })
+	})
 	sc.Step(`^the daemon is killed$`, w.killDaemon)
 	sc.Step(`^the database is damaged$`, w.damage)
 	sc.Step(`^it prints "([^"]*)"$`, w.prints)
@@ -118,6 +137,22 @@ func (w *world) file(first, second string) error {
 		}
 	}
 	return nil
+}
+
+// open starts the interface. Its editor writes what the scenario said.
+func (w *world) open() error {
+	editor := filepath.Join(w.root, "editor")
+	if err := os.WriteFile(editor, []byte("#!/bin/sh\ncat '"+w.root+"/text' > \"$1\"\n"), 0o700); err != nil {
+		return err
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.Dir = w.here
+	cmd.Env = []string{"I5_TEST_MAIN=1", "ISSUES_DIR=" + w.data(), "PATH=" + os.Getenv("PATH"), "HOME=" + w.root, "EDITOR=" + editor}
+	var err error
+	if w.terminal, err = startTerminal(cmd); err != nil {
+		return err
+	}
+	return w.terminal.until(func(screen string) bool { return strings.Contains(squeeze(screen), " open\n") })
 }
 
 // run returns what a command prints, errors included.

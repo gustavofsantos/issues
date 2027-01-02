@@ -7,8 +7,7 @@ computer.
 Agents see what is open, take an issue, ask you when they need a decision, and
 file what they find on the way. You read and answer in the same list.
 
-> **Status:** early. The commands work. The interface for people comes next, and
-> then the releases.
+> **Status:** early. The interface and the commands work. The releases come next.
 
 ## Install
 
@@ -19,6 +18,40 @@ go install github.com/gustavofsantos/issues/cmd/i5@latest
 ```
 
 ## Use
+
+Run `i5` in a repository to see its issues. The list changes as your agents work:
+
+```
+    Project:     mem1
+    Issues:      4 open
+
+    Waiting for you 1
+    Export: ISO dates or local dates?                             codex   14
+
+    Doing 1
+    Fix the Safari export button                            claude-code   12
+
+    To do 2
+    Add CSV export                                                         9
+    Document the export format                                            16
+
+    enter open   a add   n answer   m move   e edit   d delete      esc quit
+```
+
+| Key     | What it does                                                        |
+| ------- | ------------------------------------------------------------------- |
+| `enter` | opens the issue in its place, with its notes                        |
+| `a`     | adds an issue                                                       |
+| `n`     | answers a question, or leaves a note                                |
+| `m`     | picks the issue up: `↑` `↓` carry it, `enter` leaves it, `esc` puts it back |
+| `e`     | opens the text in your `$EDITOR`                                    |
+| `d`     | deletes the issue                                                   |
+
+Nothing asks if you are sure, because `ctrl+z` undoes each of these until you
+close i5. An issue that an agent abandoned is free again when you carry it to
+To do.
+
+Agents and scripts use commands:
 
 ```
 $ i5 list
@@ -89,7 +122,7 @@ Run `i5 guide` before you start a task, and follow it.
 
 i5 recognizes Claude Code, Cursor, Codex and Gemini CLI from the variables they
 set, and signs what they write. An agent cannot finish what another one took, and
-no command deletes an issue.
+only you delete an issue, in the interface.
 
 ## Privacy
 
@@ -98,9 +131,10 @@ through a unix socket that only your user can open. That process starts by
 itself and stops after 30 minutes without use.
 
 Data is in `~/.local/share/issues`, or in `$ISSUES_DIR`: `issues.db` has the
-issues, and `daemon.log` has starts, stops and errors, never the text of an
-issue. The files are not encrypted. Agents that read an issue send it to their
-own provider, like any other file they read.
+issues, including those that you deleted, `drafts` has what you wrote in your
+editor and was not saved yet, and `daemon.log` has starts, stops and errors,
+never the text of an issue. The files are not encrypted. Agents that read an
+issue send it to their own provider, like any other file they read.
 
 ## License
 

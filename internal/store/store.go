@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gustavofsantos/issues/internal/issue"
@@ -17,10 +18,14 @@ import (
 )
 
 //go:embed schema.sql
-var schema string
+var schema1 string
 
-// schemaVersion grows with each change to the schema.
-const schemaVersion = 1
+//go:embed schema2.sql
+var schema2 string
+
+// schemas has what each version of the database adds to the one before. The
+// version of a database is how many of them it has.
+var schemas = []string{schema1, schema2}
 
 // Store is the database. Its single connection locks the file, so that no
 // other program changes it behind the daemon.
@@ -55,8 +60,8 @@ func Open(path string) (*Store, error) {
 	return &Store{db}, nil
 }
 
-// prepare creates the tables of a new database, and refuses one that this
-// version cannot read.
+// prepare creates the tables of a new database, updates an old one, and refuses
+// one that this version cannot read.
 func prepare(db *sql.DB) error {
 	// Taking a write lock here makes the exclusive lock effective right away.
 	if _, err := db.Exec("BEGIN EXCLUSIVE; COMMIT"); err != nil {
@@ -66,14 +71,22 @@ func prepare(db *sql.DB) error {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	switch version {
-	case schemaVersion:
+	if version < 0 || version > len(schemas) {
+		return errors.New("it was created by a newer i5. Update this one")
+	}
+	if version == len(schemas) {
 		return nil
-	case 0:
-		_, err := db.Exec(fmt.Sprintf("BEGIN; %s; PRAGMA user_version = %d; COMMIT", schema, schemaVersion))
+	}
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
-	return errors.New("it was created by a newer i5. Update this one")
+	defer tx.Rollback()
+	missing := strings.Join(schemas[version:], "\n")
+	if _, err := tx.Exec(fmt.Sprintf("%s; PRAGMA user_version = %d", missing, len(schemas))); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // explain says what to do about a database that did not open.
@@ -95,6 +108,14 @@ func explain(path string, err error) error {
 // Close releases the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// record is an issue as it is saved, without its notes.
+type record struct {
+	issue.Issue
+	text    string
+	author  string
+	deleted bool
+}
+
 // Add files an issue in a project.
 func (s *Store) Add(project, author, text string) (issue.Issue, error) {
 	text = issue.Clean(text)
@@ -104,24 +125,38 @@ func (s *Store) Add(project, author, text string) (issue.Issue, error) {
 	if project == "" {
 		return issue.Issue{}, issue.Errorf("the project is missing. Nothing was saved.")
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return issue.Issue{}, err
+	}
+	defer tx.Rollback()
 	now := time.Now()
 	title, _ := issue.Split(text)
-	i := issue.Issue{Project: project, Title: title, State: issue.Todo, MovedAt: now}
-	err := s.db.QueryRow(`INSERT INTO issues (project, number, text, state, author, created_at, moved_at)
+	i := issue.Issue{Project: project, Title: title, State: issue.Todo, CreatedAt: now, MovedAt: now}
+	var seq int64
+	// The numbers of deleted issues are not used again.
+	if err := tx.QueryRow(`INSERT INTO issues (project, number, text, state, author, created_at, moved_at)
 		SELECT ?1, coalesce(max(number), 0) + 1, ?2, 'todo', ?3, ?4, ?4 FROM issues WHERE project = ?1
-		RETURNING number`, project, text, author, now.UnixMilli()).Scan(&i.Number)
-	return i, err
+		RETURNING seq, number`, project, text, author, now.UnixMilli()).Scan(&seq, &i.Number); err != nil {
+		return issue.Issue{}, err
+	}
+	// Undoing the first change leaves the issue as if it was never there.
+	before := record{Issue: i, text: text, author: author, deleted: true}
+	if i.Change, err = remember(tx, seq, before, text, nil, author, now); err != nil {
+		return issue.Issue{}, err
+	}
+	return i, tx.Commit()
 }
 
 // Take gives an issue to author. It fails if someone has it, even under the
 // same name: two sessions of one agent are two agents.
 func (s *Store) Take(project string, number int, author string) (issue.Issue, error) {
-	return s.change(project, number, author, func(_ *sql.Tx, _ int64, i *issue.Issue) error {
-		if i.State == issue.Doing || i.State == issue.Waiting {
+	return s.change(project, number, author, nil, func(r *record) error {
+		if r.State == issue.Doing || r.State == issue.Waiting {
 			return issue.Errorf("%s is with %s, %s since %s. If that is not you, take another: i5 list todo",
-				i.ID(), i.Owner, i.State, i.MovedAt.Local().Format("2006-01-02 15:04"))
+				r.ID(), r.Owner, r.State, r.MovedAt.Local().Format("2006-01-02 15:04"))
 		}
-		i.State, i.Owner = issue.Doing, author
+		r.State, r.Owner = issue.Doing, author
 		return nil
 	})
 }
@@ -129,9 +164,9 @@ func (s *Store) Take(project string, number int, author string) (issue.Issue, er
 // Note adds a note to an issue. The note of a person is the answer that an
 // issue waits for.
 func (s *Store) Note(project string, number int, author, text string) (issue.Issue, error) {
-	return s.write(project, number, author, text, false, func(i *issue.Issue) error {
-		if i.State == issue.Waiting && author == issue.Me {
-			i.State = issue.Doing
+	return s.change(project, number, author, &note{text: text}, func(r *record) error {
+		if r.State == issue.Waiting && author == issue.Me {
+			r.State = issue.Doing
 		}
 		return nil
 	})
@@ -140,53 +175,149 @@ func (s *Store) Note(project string, number int, author, text string) (issue.Iss
 // Ask adds a question to an issue, which then waits for a person. Who asks
 // about an issue that nobody took, takes it.
 func (s *Store) Ask(project string, number int, author, text string) (issue.Issue, error) {
-	return s.write(project, number, author, text, true, func(i *issue.Issue) error {
+	return s.change(project, number, author, &note{text, true}, func(r *record) error {
 		switch {
-		case i.State == issue.Done:
-			return issue.Errorf("%s is done. To work on it again: i5 take %[1]s\nNothing was saved.", i.ID())
-		case i.State != issue.Todo && i.Owner != author:
-			return issue.Errorf("%s is with %s, who asks the questions about it. Leave a note: i5 note %[1]s\nNothing was saved.", i.ID(), i.Owner)
+		case r.State == issue.Done:
+			return issue.Errorf("%s is done. To work on it again: i5 take %[1]s\nNothing was saved.", r.ID())
+		case r.State != issue.Todo && r.Owner != author:
+			return issue.Errorf("%s is with %s, who asks the questions about it. Leave a note: i5 note %[1]s\nNothing was saved.", r.ID(), r.Owner)
 		}
-		i.State, i.Owner = issue.Waiting, author
+		r.State, r.Owner = issue.Waiting, author
 		return nil
 	})
 }
 
 // Finish marks an issue as done. Only a person finishes the work of others.
 func (s *Store) Finish(project string, number int, author string) (issue.Issue, error) {
-	return s.change(project, number, author, func(_ *sql.Tx, _ int64, i *issue.Issue) error {
+	return s.change(project, number, author, nil, func(r *record) error {
 		switch {
-		case i.State == issue.Done:
+		case r.State == issue.Done:
 			return nil
-		case i.State != issue.Todo && i.Owner != author && author != issue.Me:
-			return issue.Errorf("%s is with %s, who finishes it. Leave a note: i5 note %[1]s\nNothing was changed.", i.ID(), i.Owner)
-		case i.State == issue.Todo:
-			i.Owner = author
+		case r.State != issue.Todo && r.Owner != author && author != issue.Me:
+			return issue.Errorf("%s is with %s, who finishes it. Leave a note: i5 note %[1]s\nNothing was changed.", r.ID(), r.Owner)
+		case r.State == issue.Todo:
+			r.Owner = author
 		}
-		i.State = issue.Done
+		r.State = issue.Done
 		return nil
 	})
 }
 
-// write is a change that also adds a note.
-func (s *Store) write(project string, number int, author, text string, question bool, move func(*issue.Issue) error) (issue.Issue, error) {
-	text = issue.Clean(text)
-	if err := issue.CheckText(text); err != nil {
+// Move brings an issue to a state, whoever has it. In todo nobody has it
+// anymore. An issue comes to waiting only with a question.
+func (s *Store) Move(project string, number int, author string, to issue.State) (issue.Issue, error) {
+	if err := onlyPerson(author, "moves the issues of others"); err != nil {
 		return issue.Issue{}, err
 	}
-	return s.change(project, number, author, func(tx *sql.Tx, seq int64, i *issue.Issue) error {
-		if err := move(i); err != nil {
-			return err
+	switch to {
+	case issue.Done:
+		return s.Finish(project, number, author)
+	case issue.Todo, issue.Doing:
+	default:
+		return issue.Issue{}, issue.Errorf("an issue moves to todo, doing or done, not to %.40q. Nothing was changed.", to)
+	}
+	return s.change(project, number, author, nil, func(r *record) error {
+		r.State = to
+		if to == issue.Todo {
+			r.Owner = ""
+		} else if r.Owner == "" {
+			r.Owner = author
 		}
-		_, err := tx.Exec("INSERT INTO notes (issue, question, text, author, created_at) VALUES (?, ?, ?, ?, ?)",
-			seq, question, text, author, time.Now().UnixMilli())
-		return err
+		return nil
 	})
 }
 
-// change runs move on an issue and saves the state and the owner that it
-// leaves, all or nothing. What the issue was before stays in changes.
-func (s *Store) change(project string, number int, author string, move func(*sql.Tx, int64, *issue.Issue) error) (issue.Issue, error) {
+// Edit replaces the text of an issue.
+func (s *Store) Edit(project string, number int, author, text string) (issue.Issue, error) {
+	text = issue.Clean(text)
+	if err := errors.Join(onlyPerson(author, "edits an issue. Leave a note"), issue.CheckIssue(text)); err != nil {
+		return issue.Issue{}, err
+	}
+	return s.change(project, number, author, nil, func(r *record) error {
+		r.text = text
+		r.Title, _ = issue.Split(text)
+		return nil
+	})
+}
+
+// Delete hides an issue from everyone. Only Undo brings it back.
+func (s *Store) Delete(project string, number int, author string) (issue.Issue, error) {
+	if err := onlyPerson(author, "deletes an issue"); err != nil {
+		return issue.Issue{}, err
+	}
+	return s.change(project, number, author, nil, func(r *record) error {
+		r.deleted = true
+		return nil
+	})
+}
+
+func onlyPerson(author, does string) error {
+	if author != issue.Me {
+		return issue.Errorf("only a person %s. Nothing was changed.", does)
+	}
+	return nil
+}
+
+// Undo makes an issue what it was before a change that author made. It fails if
+// something else changed it since, which would be undone too.
+func (s *Store) Undo(change int64, author string) (issue.Issue, error) {
+	if err := onlyPerson(author, "undoes a change"); err != nil {
+		return issue.Issue{}, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return issue.Issue{}, err
+	}
+	defer tx.Rollback()
+	var project, by string
+	var number int
+	var seq, latest int64
+	var note sql.NullInt64
+	err = tx.QueryRow(`SELECT i.seq, i.project, i.number, c.author, c.note,
+			(SELECT max(seq) FROM changes WHERE issue = i.seq AND NOT undone)
+		FROM changes c JOIN issues i ON i.seq = c.issue WHERE c.seq = ? AND NOT c.undone`, change).
+		Scan(&seq, &project, &number, &by, &note, &latest)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return issue.Issue{}, issue.Errorf("that was already undone")
+	case err != nil:
+		return issue.Issue{}, err
+	case by != author:
+		return issue.Issue{}, issue.Errorf("%s made that change to %s. Nothing was undone.", by, issue.ID(project, number))
+	case latest != change:
+		return issue.Issue{}, issue.Errorf("%s changed again after that, so nothing was undone.", issue.ID(project, number))
+	}
+	if _, err := tx.Exec(`UPDATE issues SET text = coalesce(c.text, issues.text), state = c.state, owner = c.owner,
+		moved_at = c.moved_at, deleted = c.deleted FROM changes c WHERE c.seq = ? AND issues.seq = c.issue`, change); err != nil {
+		return issue.Issue{}, err
+	}
+	if _, err := tx.Exec("UPDATE changes SET undone = 1, note = NULL WHERE seq = ?", change); err != nil {
+		return issue.Issue{}, err
+	}
+	if _, err := tx.Exec("DELETE FROM notes WHERE seq = ?", note); err != nil {
+		return issue.Issue{}, err
+	}
+	_, after, err := get(tx, project, number)
+	if err != nil {
+		return issue.Issue{}, err
+	}
+	return after.Issue, tx.Commit()
+}
+
+type note struct {
+	text     string
+	question bool
+}
+
+// change runs move on an issue and saves what it leaves, along with a note if
+// there is one, all or nothing. What the issue was before stays in changes.
+func (s *Store) change(project string, number int, author string, added *note, move func(*record) error) (issue.Issue, error) {
+	if added != nil {
+		added.text = issue.Clean(added.text)
+		if err := issue.CheckText(added.text); err != nil {
+			return issue.Issue{}, err
+		}
+	}
 	if err := issue.CheckAuthor(author); err != nil {
 		return issue.Issue{}, err
 	}
@@ -195,27 +326,54 @@ func (s *Store) change(project string, number int, author string, move func(*sql
 		return issue.Issue{}, err
 	}
 	defer tx.Rollback()
-	seq, full, err := get(tx, project, number)
+	seq, before, err := get(tx, project, number)
 	if err != nil {
 		return issue.Issue{}, err
 	}
-	before, after := full.Issue, full.Issue
-	if err := move(tx, seq, &after); err != nil {
+	if before.deleted {
+		return issue.Issue{}, missing(before.Issue)
+	}
+	after := before
+	if err := move(&after); err != nil {
 		return issue.Issue{}, err
 	}
-	if after != before {
-		after.MovedAt = time.Now()
-		if _, err := tx.Exec(`INSERT INTO changes (issue, state, owner, moved_at, author, created_at)
-			VALUES (?, ?, nullif(?, ''), ?, ?, ?)`,
-			seq, before.State, before.Owner, before.MovedAt.UnixMilli(), author, after.MovedAt.UnixMilli()); err != nil {
-			return issue.Issue{}, err
-		}
-		if _, err := tx.Exec("UPDATE issues SET state = ?, owner = nullif(?, ''), moved_at = ? WHERE seq = ?",
-			after.State, after.Owner, after.MovedAt.UnixMilli(), seq); err != nil {
+	now := time.Now()
+	var written any
+	if added != nil {
+		if err := tx.QueryRow(`INSERT INTO notes (issue, question, text, author, created_at) VALUES (?, ?, ?, ?, ?) RETURNING seq`,
+			seq, added.question, added.text, author, now.UnixMilli()).Scan(&written); err != nil {
 			return issue.Issue{}, err
 		}
 	}
-	return after, tx.Commit()
+	// The note of an agent that changes nothing else is not in changes: nobody
+	// undoes it, and it must not keep a person from undoing what came before.
+	if after == before && (added == nil || author != issue.Me) {
+		return after.Issue, tx.Commit()
+	}
+	if after.State != before.State || after.Owner != before.Owner {
+		after.MovedAt = now
+	}
+	if after.Change, err = remember(tx, seq, before, after.text, written, author, now); err != nil {
+		return issue.Issue{}, err
+	}
+	if _, err := tx.Exec("UPDATE issues SET text = ?, state = ?, owner = nullif(?, ''), moved_at = ?, deleted = ? WHERE seq = ?",
+		after.text, after.State, after.Owner, after.MovedAt.UnixMilli(), after.deleted, seq); err != nil {
+		return issue.Issue{}, err
+	}
+	return after.Issue, tx.Commit()
+}
+
+// remember saves what an issue was before a change, and returns the number of
+// the change. The text is there only if it is another one now.
+func remember(tx *sql.Tx, seq int64, before record, textNow string, note any, author string, at time.Time) (change int64, err error) {
+	var text any
+	if before.text != textNow {
+		text = before.text
+	}
+	err = tx.QueryRow(`INSERT INTO changes (issue, text, state, owner, moved_at, deleted, note, author, created_at)
+		VALUES (?, ?, ?, nullif(?, ''), ?, ?, ?, ?, ?) RETURNING seq`,
+		seq, text, before.State, before.Owner, before.MovedAt.UnixMilli(), before.deleted, note, author, at.UnixMilli()).Scan(&change)
+	return change, err
 }
 
 // Get returns an issue and its notes.
@@ -225,10 +383,15 @@ func (s *Store) Get(project string, number int) (issue.Full, error) {
 		return issue.Full{}, err
 	}
 	defer tx.Rollback()
-	seq, full, err := get(tx, project, number)
+	seq, r, err := get(tx, project, number)
 	if err != nil {
 		return issue.Full{}, err
 	}
+	if r.deleted {
+		return issue.Full{}, missing(r.Issue)
+	}
+	full := issue.Full{Issue: r.Issue, Author: r.author}
+	_, full.Body = issue.Split(r.text)
 	rows, err := tx.Query("SELECT question, text, author, created_at FROM notes WHERE issue = ? ORDER BY seq", seq)
 	if err != nil {
 		return issue.Full{}, err
@@ -246,27 +409,31 @@ func (s *Store) Get(project string, number int) (issue.Full, error) {
 	return full, rows.Err()
 }
 
-func get(tx *sql.Tx, project string, number int) (seq int64, full issue.Full, err error) {
-	var text string
+// get also returns an issue that was deleted.
+func get(tx *sql.Tx, project string, number int) (seq int64, r record, err error) {
 	var created, moved int64
-	full.Project, full.Number = project, number
-	err = tx.QueryRow(`SELECT seq, text, state, coalesce(owner, ''), author, created_at, moved_at
+	r.Project, r.Number = project, number
+	err = tx.QueryRow(`SELECT seq, text, state, coalesce(owner, ''), author, created_at, moved_at, deleted
 		FROM issues WHERE project = ? AND number = ?`, project, number).
-		Scan(&seq, &text, &full.State, &full.Owner, &full.Author, &created, &moved)
+		Scan(&seq, &r.text, &r.State, &r.Owner, &r.author, &created, &moved, &r.deleted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, full, issue.Errorf("there is no issue %s. See what is open: i5 list", full.ID())
+		return 0, r, missing(r.Issue)
 	}
-	full.Title, full.Body = issue.Split(text)
-	full.CreatedAt, full.MovedAt = time.UnixMilli(created), time.UnixMilli(moved)
-	return seq, full, err
+	r.Title, _ = issue.Split(r.text)
+	r.CreatedAt, r.MovedAt = time.UnixMilli(created), time.UnixMilli(moved)
+	return seq, r, err
+}
+
+func missing(i issue.Issue) error {
+	return issue.Errorf("there is no issue %s. See what is open: i5 list", i.ID())
 }
 
 // List returns the issues of a project, or of all of them if it is empty. An
 // empty state is everything that is open. What waits for a person comes first,
 // and then the oldest. Of what is done, the latest comes first.
 func (s *Store) List(project string, state issue.State) ([]issue.Issue, error) {
-	rows, err := s.db.Query(`SELECT project, number, text, state, coalesce(owner, ''), moved_at FROM issues
-		WHERE (?1 = '' OR project = ?1) AND (state = ?2 OR (?2 = '' AND state <> 'done'))
+	rows, err := s.db.Query(`SELECT project, number, text, state, coalesce(owner, ''), created_at, moved_at FROM issues
+		WHERE NOT deleted AND (?1 = '' OR project = ?1) AND (state = ?2 OR (?2 = '' AND state <> 'done'))
 		ORDER BY CASE state WHEN 'waiting' THEN 0 WHEN 'doing' THEN 1 ELSE 2 END,
 			CASE state WHEN 'done' THEN -moved_at END, seq`, project, state)
 	if err != nil {
@@ -277,12 +444,12 @@ func (s *Store) List(project string, state issue.State) ([]issue.Issue, error) {
 	for rows.Next() {
 		var i issue.Issue
 		var text string
-		var moved int64
-		if err := rows.Scan(&i.Project, &i.Number, &text, &i.State, &i.Owner, &moved); err != nil {
+		var created, moved int64
+		if err := rows.Scan(&i.Project, &i.Number, &text, &i.State, &i.Owner, &created, &moved); err != nil {
 			return nil, err
 		}
 		i.Title, _ = issue.Split(text)
-		i.MovedAt = time.UnixMilli(moved)
+		i.CreatedAt, i.MovedAt = time.UnixMilli(created), time.UnixMilli(moved)
 		list = append(list, i)
 	}
 	return list, rows.Err()

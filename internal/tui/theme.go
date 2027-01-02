@@ -1,0 +1,45 @@
+package tui
+
+import (
+	"image/color"
+
+	"charm.land/lipgloss/v2"
+)
+
+// theme has no colors of its own. Accents are the blue and the red of the
+// terminal, and the quiet tones are mixed from its foreground and background.
+type theme struct {
+	fg, bg                color.Color // nil until the terminal says
+	text, key, dim, label lipgloss.Style
+	bad                   lipgloss.Style
+	selected              func(lipgloss.Style) lipgloss.Style
+}
+
+func newTheme(fg, bg color.Color) theme {
+	plain := lipgloss.NewStyle()
+	th := theme{
+		fg: fg, bg: bg,
+		text:     plain,
+		key:      plain.Bold(true),
+		dim:      plain.Faint(true),
+		label:    plain.Foreground(lipgloss.Blue).Bold(true),
+		bad:      plain.Foreground(lipgloss.Red),
+		selected: func(s lipgloss.Style) lipgloss.Style { return s.Reverse(true) },
+	}
+	if fg != nil && bg != nil {
+		th.dim = plain.Foreground(mix(bg, fg, 0.65))
+		shade := mix(bg, fg, 0.10)
+		th.selected = func(s lipgloss.Style) lipgloss.Style { return s.Background(shade) }
+	}
+	return th
+}
+
+// mix returns the color that is amount of the way from a to b.
+func mix(a, b color.Color, amount float64) color.Color {
+	ar, ag, ab, _ := a.RGBA()
+	br, bg, bb, _ := b.RGBA()
+	channel := func(x, y uint32) uint8 {
+		return uint8((float64(x)*(1-amount) + float64(y)*amount) / 257)
+	}
+	return color.RGBA{channel(ar, br), channel(ag, bg), channel(ab, bb), 255}
+}

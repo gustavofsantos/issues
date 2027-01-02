@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ func FuzzSessions(f *testing.F) {
 	f.Add([]byte("a0t0k0n1d0t1r0k5n4l0g0"), "Fix it\nsoon")
 	f.Add([]byte{0, 0, 0, 1, 2, 4, 4, 5, 3, 4, 7, 0, 5, 5, 2, 4}, "\x1b[31mred\x1b[0m\r\n\xff\u200b\tnext\r")
 	f.Add([]byte{0, 3, 2, 3, 4, 3, 3, 0, 5, 0, 1, 0, 0, 9, 3, 2}, strings.Repeat("long ", 60)+"\n\n--- \x00")
+	f.Add([]byte{0, 0, 2, 1, 4, 1, 8, 0, 8, 4, 8, 8, 8, 12, 8, 16, 8, 20}, "Fix it\nsoon")
 	f.Fuzz(func(t *testing.T, script []byte, text string) {
 		p := start(t)
 		for n := 0; n+1 < len(script) && n < 2*maxSteps; n += 2 {
@@ -109,7 +111,7 @@ func (p *product) run(who, stdin string, args ...string) (stdout, stderr string,
 	return out.String(), problem.String(), ok
 }
 
-var verbs = []string{"add", "add", "take", "note", "ask", "done", "list", "restart"}
+var verbs = []string{"add", "add", "take", "note", "ask", "done", "list", "restart", "undo"}
 
 func (p *product) step(what, how byte, text string) {
 	verb := verbs[int(what)%len(verbs)]
@@ -121,6 +123,11 @@ func (p *product) step(what, how byte, text string) {
 		p.stop()
 		p.serve()
 		p.check("", false)
+		return
+	}
+	if verb == "undo" {
+		p.undo(int(how), id, text)
+		p.check("", false) // as if nothing had happened
 		return
 	}
 	args := []string{verb, id}
@@ -146,6 +153,38 @@ func (p *product) step(what, how byte, text string) {
 				p.fail("%q was lost from %s:\n%s", word, id, p.seen[id])
 			}
 		}
+	}
+}
+
+// undo changes an issue as only the interface does, and undoes it.
+func (p *product) undo(how int, id, text string) {
+	c, err := client.Connect(p.dir)
+	if err != nil {
+		p.fail("%v", err)
+	}
+	defer c.Close()
+	number, err := strconv.Atoi(id)
+	if err != nil {
+		p.fail("%v", err)
+	}
+	var i issue.Issue
+	switch how / 4 % 5 { // the rest of how says which issue and text
+	case 0:
+		i, err = c.Move("mem1", number, issue.Me, issue.Todo)
+	case 1:
+		i, err = c.Move("mem1", number, issue.Me, issue.Done)
+	case 2:
+		i, err = c.Edit("mem1", number, issue.Me, text)
+	case 3:
+		i, err = c.Note("mem1", number, issue.Me, text)
+	case 4:
+		i, err = c.Delete("mem1", number, issue.Me)
+	}
+	if err != nil || i.Change == 0 { // it is missing, or it was like that already
+		return
+	}
+	if _, err := c.Undo(i.Change, issue.Me); err != nil {
+		p.fail("undo: %v", err)
 	}
 }
 

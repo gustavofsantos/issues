@@ -36,12 +36,17 @@ const (
 
 // Issue is one thing to do. Only an issue in Todo has no owner.
 type Issue struct {
-	Project string    `json:"project"`
-	Number  int       `json:"number"` // counts from 1 in each project
-	Title   string    `json:"title"`  // the first line of the text
-	State   State     `json:"state"`
-	Owner   string    `json:"owner,omitempty"` // who took it, or finished it
-	MovedAt time.Time `json:"moved_at"`        // when it came to this state
+	Project string `json:"project"`
+	Number  int    `json:"number"` // counts from 1 in each project
+	Title   string `json:"title"`  // the first line of the text
+	State   State  `json:"state"`
+	Owner   string `json:"owner,omitempty"` // who took it, or finished it
+	// CreatedAt is the order of the issues in a state, from the oldest.
+	CreatedAt time.Time `json:"created_at"`
+	MovedAt   time.Time `json:"moved_at"` // when it came to this state
+	// Change is what undoes the change that an answer is about, and is missing
+	// when nothing changed.
+	Change int64 `json:"change,omitempty"`
 }
 
 // ID names the issue from anywhere, such as mem1/14.
@@ -53,10 +58,9 @@ func ID(project string, number int) string { return fmt.Sprintf("%s/%d", project
 // Full is an issue with everything that was written about it.
 type Full struct {
 	Issue
-	Body      string    `json:"body,omitempty"` // the text after the title
-	Author    string    `json:"author"`
-	CreatedAt time.Time `json:"created_at"`
-	Notes     []Note    `json:"notes"` // the oldest first
+	Body   string `json:"body,omitempty"` // the text after the title
+	Author string `json:"author"`
+	Notes  []Note `json:"notes"` // the oldest first
 }
 
 // Note is something that was added to an issue after it was filed.
