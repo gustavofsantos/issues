@@ -227,7 +227,9 @@ func (d *daemon) handler() http.Handler {
 		return d.store.Edit(in.Project, in.Number, in.Author, in.Text)
 	})
 	write("POST /delete", func(in api.Write) (issue.Issue, error) { return d.store.Delete(in.Project, in.Number, in.Author) })
-	write("POST /undo", func(in api.Write) (issue.Issue, error) { return d.store.Undo(in.Change, in.Author) })
+	write("POST /undo", func(in api.Write) (issue.Issue, error) {
+		return d.store.Undo(in.Project, in.Number, in.Revision, in.Author)
+	})
 	mux.HandleFunc("GET /changes", d.watch)
 	read("POST /shutdown", func(*http.Request) (any, error) {
 		d.stopOnce.Do(func() { close(d.stop) })
