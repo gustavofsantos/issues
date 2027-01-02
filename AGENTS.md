@@ -7,6 +7,8 @@
 - Only the daemon opens the database. Everything else uses `internal/client`.
 - The rules about who can do what are in `internal/store`, so that they are the
   same for everyone.
+- Revisions and notes never change and are never deleted. To undo is to add a
+  revision.
 - Never write the text of an issue or a note to the log.
 - Output is for pipes: plain text, one issue per line, columns separated by tabs.
 - Errors say what to do next; agents learn the tool from them.

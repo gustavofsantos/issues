@@ -210,9 +210,9 @@ func (c *Client) Delete(project string, number int, author string) (issue.Issue,
 	return c.write("/delete", api.Write{Project: project, Number: number, Author: author})
 }
 
-// Undo undoes a change, which is in the answer to what made it.
-func (c *Client) Undo(change int64, author string) (issue.Issue, error) {
-	return c.write("/undo", api.Write{Change: change, Author: author})
+// Undo undoes a revision, which is in the answer to what made it.
+func (c *Client) Undo(project string, number, revision int, author string) (issue.Issue, error) {
+	return c.write("/undo", api.Write{Project: project, Number: number, Revision: revision, Author: author})
 }
 
 func (c *Client) write(path string, in api.Write) (issue.Issue, error) {

@@ -44,9 +44,9 @@ type Issue struct {
 	// CreatedAt is the order of the issues in a state, from the oldest.
 	CreatedAt time.Time `json:"created_at"`
 	MovedAt   time.Time `json:"moved_at"` // when it came to this state
-	// Change is what undoes the change that an answer is about, and is missing
-	// when nothing changed.
-	Change int64 `json:"change,omitempty"`
+	// Revision is the one that the request made, to undo it. It is missing when
+	// nothing changed.
+	Revision int `json:"revision,omitempty"`
 }
 
 // ID names the issue from anywhere, such as mem1/14.
