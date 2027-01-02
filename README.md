@@ -7,15 +7,21 @@ computer.
 Agents see what is open, take an issue, ask you when they need a decision, and
 file what they find on the way. You read and answer in the same list.
 
-> **Status:** early. The interface and the commands work. The releases come next.
+> **Status:** early. The commands, the keys and the output can still change.
 
 ## Install
 
-With Go 1.27 or newer and git, on macOS or Linux:
+On macOS or Linux, with [Homebrew](https://brew.sh):
 
 ```sh
-go install github.com/gustavofsantos/issues/cmd/i5@latest
+brew install gustavofsantos/tap/i5
 ```
+
+Without it, download an archive from the
+[releases](https://github.com/gustavofsantos/issues/releases), or build it with
+Go 1.27 or newer: `go install github.com/gustavofsantos/issues/cmd/i5@latest`.
+`gh attestation verify <archive> -R gustavofsantos/issues` proves that an archive
+was built from this repository. i5 needs git.
 
 ## Use
 

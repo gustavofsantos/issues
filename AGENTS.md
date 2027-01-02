@@ -21,6 +21,8 @@
 `make` lists the commands for working on i5. Check with `make check`, which
 checks what CI does.
 
+To release a version, follow `RELEASING.md`.
+
 ## Tests
 
 Few, and each for a reason. There are four kinds:
