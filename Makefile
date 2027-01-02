@@ -1,7 +1,7 @@
 FUZZTIME ?= 1m
 GOVULNCHECK = golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-.PHONY: help install try check vuln fuzz explore
+.PHONY: help install try check vuln fuzz explore dist
 
 help: ## list these commands
 	@awk -F ':.*## ' '/^[a-z]+:.*## / { printf "make %-9s %s\n", $$1, $$2 }' Makefile
@@ -29,3 +29,6 @@ fuzz: ## random sessions of agents and a person (FUZZTIME=1m)
 
 explore: ## random keys in the interface, by Bombadil (FUZZTIME=1m); needs npx
 	explore/explore.sh $(FUZZTIME)
+
+dist: ## the archives of a release, from the current commit
+	./dist.sh
